@@ -94,6 +94,14 @@ fn print_report(report: &LintReport) {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if !cli.path.exists() {
+        eprintln!("Error: path '{}' does not exist.", cli.path.display());
+        return ExitCode::from(1);
+    }
+    if !cli.path.is_dir() {
+        eprintln!("Error: path '{}' is not a directory.", cli.path.display());
+        return ExitCode::from(1);
+    }
     let root = std::fs::canonicalize(&cli.path).unwrap_or(cli.path);
     let files = discover_context_files(&root, !cli.no_global, None);
     let report = analyze_context(&files, cli.max_tokens, cli.max_tokens_err);

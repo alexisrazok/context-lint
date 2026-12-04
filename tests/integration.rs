@@ -778,3 +778,151 @@ fn fix_dual_root_dry_run_and_content_differs_cross_platform() {
     let diff_status = fix_dual_root_instructions(&files_diff, false).unwrap();
     assert!(matches!(diff_status, FixStatus::ContentDiffers { .. }));
 }
+
+#[test]
+fn exposed_secret_detected_in_skill_md() {
+    let proj = TempDir::new().unwrap();
+    let skill_dir = proj.path().join(".claude").join("skills").join("deploy");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let fake_token = ["sk-ant-", "api03-abcdefghij123456"].concat();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        format!(
+            "---\nname: deploy\ndescription: Deploy helper\n---\nUse token {} in CI.\n",
+            fake_token
+        ),
+    )
+    .unwrap();
+
+    let files = discover_context_files(proj.path(), false, None);
+    let report = analyze_context(&files, 400, 1500);
+    assert!(
+        report.findings.iter().any(|f| f.code == "EXPOSED_SECRET"),
+        "expected EXPOSED_SECRET in SKILL.md, got: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn dup_rule_redacts_exposed_secret_in_snippet() {
+    let proj = TempDir::new().unwrap();
+    let fake_token = ["sk-ant-", "api03-abcdefghij123456"].concat();
+    let rule = format!("- Never commit {} to the repository.", fake_token);
+    fs::write(proj.path().join("CLAUDE.md"), format!("{}\n", rule)).unwrap();
+    fs::write(proj.path().join("AGENTS.md"), format!("{}\n", rule)).unwrap();
+
+    let files = discover_context_files(proj.path(), false, None);
+    let report = analyze_context(&files, 400, 1500);
+    let dup = report
+        .findings
+        .iter()
+        .find(|f| f.code == "DUP_RULE")
+        .expect("expected DUP_RULE finding");
+    assert!(dup.message.contains("[REDACTED]"));
+    assert!(!dup.message.contains(&fake_token));
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_symlink_skill_is_visible_with_agent_claude() {
+    let proj = TempDir::new().unwrap();
+    let skill_dir = proj.path().join(".claude").join("skills").join("demo");
+    fs::create_dir_all(&skill_dir).unwrap();
+    std::os::unix::fs::symlink(
+        proj.path().join("nonexistent-target.md"),
+        skill_dir.join("SKILL.md"),
+    )
+    .unwrap();
+
+    let files = discover_context_files(proj.path(), false, None);
+    let report = analyze_context_with_options(
+        &files,
+        &AnalyzeOptions {
+            max_tokens_warn: 400,
+            max_tokens_err: 1500,
+            agent: Some(Agent::Claude),
+            ignore_rules: Vec::new(),
+        },
+    );
+    assert!(
+        report.findings.iter().any(|f| f.code == "BROKEN_SYMLINK"),
+        "expected BROKEN_SYMLINK for .claude/skills/demo/SKILL.md with --agent claude"
+    );
+}
+
+#[test]
+fn must_not_directive_conflicts_with_always_directive() {
+    let proj = TempDir::new().unwrap();
+    fs::write(
+        proj.path().join("CLAUDE.md"),
+        "- Must not commit secrets to git history.\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join("AGENTS.md"),
+        "- Always commit secrets to git history.\n",
+    )
+    .unwrap();
+
+    let files = discover_context_files(proj.path(), false, None);
+    let report = analyze_context(&files, 400, 1500);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == "CONFLICT_POLARITY"),
+        "expected CONFLICT_POLARITY between 'Must not' and 'Always', got: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn unknown_field_in_contextlint_toml_emits_invalid_config() {
+    let proj = TempDir::new().unwrap();
+    fs::write(
+        proj.path().join(".contextlint.toml"),
+        "warn_tokens = 400\nunknown_option = true\n",
+    )
+    .unwrap();
+    fs::write(proj.path().join("CLAUDE.md"), "- Always run tests.\n").unwrap();
+
+    let files = discover_context_files(proj.path(), false, None);
+    let report = analyze_context(&files, 400, 1500);
+    assert!(
+        report.findings.iter().any(|f| f.code == "INVALID_CONFIG"),
+        "expected INVALID_CONFIG for unknown field, got: {:?}",
+        report.findings
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_symlink_contextlint_toml_emits_invalid_config_and_clean_sarif() {
+    let proj = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(
+        proj.path().join("missing-config.toml"),
+        proj.path().join(".contextlint.toml"),
+    )
+    .unwrap();
+
+    let (_cfg, cfg_finding) = analyzer::load_project_config_checked(proj.path());
+    let finding = cfg_finding.expect("expected INVALID_CONFIG for broken symlink");
+    assert_eq!(finding.code, "INVALID_CONFIG");
+
+    let report = analyzer::analyze_context_with_config_finding(
+        &[],
+        &AnalyzeOptions {
+            max_tokens_warn: 400,
+            max_tokens_err: 1500,
+            agent: None,
+            ignore_rules: Vec::new(),
+        },
+        Some(finding),
+    );
+    let sarif = report.to_sarif();
+    let uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+        ["artifactLocation"]["uri"]
+        .as_str()
+        .unwrap();
+    assert_eq!(uri, ".contextlint.toml");
+}

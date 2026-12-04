@@ -105,6 +105,7 @@ impl Agent {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub warn_tokens: Option<usize>,
     pub err_tokens: Option<usize>,
@@ -128,6 +129,8 @@ pub struct LintReport {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub per_agent: BTreeMap<String, Summary>,
     pub findings: Vec<Finding>,
+    #[serde(skip)]
+    pub project_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -453,7 +456,7 @@ fn extract_directives(text: &str, source: &str) -> Vec<Directive> {
     });
     let neg_re = NEG_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(never|do not|don't|avoid|forbid|prohibit|nunca|no uses|no utilices|evita|prohibido)\b",
+            r"(?i)\b(never|do not|don't|must not|mustn't|should not|shouldn't|shouldn t|cannot|can't|can t|avoid|forbid|prohibit|nunca|no uses|no utilices|no hagas|no ejecutes|no pongas|no guardes|no subas|evita|prohibido)\b",
         )
         .unwrap()
     });
@@ -862,25 +865,81 @@ fn heavy_mcp_hint(name: &str) -> (usize, Option<&'static str>) {
     (DEFAULT_MCP_OVERHEAD, None)
 }
 
-fn load_project_config_checked(project_root: &Path) -> (ProjectConfig, Option<Finding>) {
+fn invalid_config_finding(cfg_path: &Path, msg: String) -> Finding {
+    Finding {
+        severity: "warning".into(),
+        code: "INVALID_CONFIG".into(),
+        message: msg,
+        files: vec![cfg_path.to_string_lossy().into_owned()],
+    }
+}
+
+pub fn load_project_config_checked(project_root: &Path) -> (ProjectConfig, Option<Finding>) {
     let cfg_path = project_root.join(".contextlint.toml");
-    let Some(content) = read_text_capped(&cfg_path) else {
+    let Ok(sym_meta) = fs::symlink_metadata(&cfg_path) else {
         return (ProjectConfig::default(), None);
+    };
+    let meta = match fs::metadata(&cfg_path) {
+        Ok(m) => m,
+        Err(err) => {
+            let msg = if sym_meta.file_type().is_symlink() {
+                format!("Invalid .contextlint.toml: broken symlink ({})", err)
+            } else {
+                format!("Cannot read .contextlint.toml: {}", err)
+            };
+            return (
+                ProjectConfig::default(),
+                Some(invalid_config_finding(&cfg_path, msg)),
+            );
+        }
+    };
+    if !meta.is_file() {
+        return (
+            ProjectConfig::default(),
+            Some(invalid_config_finding(
+                &cfg_path,
+                "Invalid .contextlint.toml: expected a regular file".into(),
+            )),
+        );
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return (
+            ProjectConfig::default(),
+            Some(invalid_config_finding(
+                &cfg_path,
+                format!(
+                    "Invalid .contextlint.toml: file size ({} bytes) exceeds {} byte limit",
+                    meta.len(),
+                    MAX_FILE_BYTES
+                ),
+            )),
+        );
+    }
+    let content = match fs::read(&cfg_path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(err) => {
+            return (
+                ProjectConfig::default(),
+                Some(invalid_config_finding(
+                    &cfg_path,
+                    format!("Cannot read .contextlint.toml: {}", err),
+                )),
+            );
+        }
     };
     match toml::from_str::<ProjectConfig>(&content) {
         Ok(cfg) => (cfg, None),
         Err(err) => (
             ProjectConfig::default(),
-            Some(Finding {
-                severity: "warning".into(),
-                code: "INVALID_CONFIG".into(),
-                message: format!("Invalid TOML in .contextlint.toml: {}", err),
-                files: vec![cfg_path.to_string_lossy().into_owned()],
-            }),
+            Some(invalid_config_finding(
+                &cfg_path,
+                format!("Invalid TOML in .contextlint.toml: {}", err),
+            )),
         ),
     }
 }
 
+#[allow(dead_code)]
 pub fn load_project_config(project_root: &Path) -> ProjectConfig {
     load_project_config_checked(project_root).0
 }
@@ -889,9 +948,41 @@ pub fn validate_project_config(project_root: &Path) -> Option<Finding> {
     load_project_config_checked(project_root).1
 }
 
+fn infer_kind_from_path(p: &str) -> &'static str {
+    if p.contains("/.agents/skills/")
+        || p.contains("/.claude/skills/")
+        || p.contains("/.codex/skills/")
+        || p.contains("/.gemini/config/skills/")
+        || p.contains("/.gemini/antigravity/skills/")
+        || p.ends_with("/SKILL.md")
+        || p == "SKILL.md"
+    {
+        "skill"
+    } else if p.ends_with("/.mcp.json")
+        || p == ".mcp.json"
+        || p.ends_with("/.claude.json")
+        || p.ends_with("/.claude/settings.json")
+        || p.ends_with("/.vscode/mcp.json")
+        || p.ends_with("/.cursor/mcp.json")
+        || p.ends_with("/.codex/config.toml")
+        || p.ends_with("/.gemini/settings.json")
+        || p.ends_with("/.gemini/config/mcp_config.json")
+        || p.ends_with("/.gemini/antigravity/mcp_config.json")
+    {
+        "mcp"
+    } else {
+        "instructions"
+    }
+}
+
 fn agents_for_path(path_str: &str, kind: &str) -> Vec<Agent> {
     let p = path_str.replace('\\', "/");
-    match kind {
+    let effective_kind = if kind == "broken_symlink" {
+        infer_kind_from_path(&p)
+    } else {
+        kind
+    };
+    match effective_kind {
         "skill" => {
             if p.contains("/.agents/skills/") {
                 Agent::ALL.to_vec()
@@ -970,20 +1061,6 @@ fn agents_for_path(path_str: &str, kind: &str) -> Vec<Agent> {
     }
 }
 
-#[allow(dead_code)]
-pub fn agents_for_context_file(cf: &ContextFile) -> HashSet<Agent> {
-    let mut set = HashSet::new();
-    for a in agents_for_path(&cf.path, &cf.kind) {
-        set.insert(a);
-    }
-    for alias in &cf.aliases {
-        for a in agents_for_path(alias, &cf.kind) {
-            set.insert(a);
-        }
-    }
-    set
-}
-
 fn agent_mask_for_context_file(cf: &ContextFile) -> u8 {
     let mut mask = 0u8;
     for a in agents_for_path(&cf.path, &cf.kind) {
@@ -1020,7 +1097,7 @@ fn parse_skill_frontmatter(content: &str) -> SkillMeta {
     let Some(first) = lines.next() else {
         return SkillMeta::default();
     };
-    if first.trim().trim_start_matches('\u{feff}') != "---" {
+    if first.trim_start_matches('\u{feff}').trim() != "---" {
         return SkillMeta::default();
     }
 
@@ -1124,14 +1201,44 @@ fn is_secret_uri_ref(line: &str, byte_idx: usize) -> bool {
     before[token_start..].contains("secret://")
 }
 
-fn scan_exposed_secrets(files: &[&ContextFile], findings: &mut Vec<Finding>) {
+fn secret_regex() -> &'static Regex {
     static SECRET_RE: OnceLock<Regex> = OnceLock::new();
-    let secret_re = SECRET_RE.get_or_init(|| {
+    SECRET_RE.get_or_init(|| {
         Regex::new(
             r"(?:^|[^A-Za-z0-9_])((?:sk-ant-|sk-|ghp_|gho_|github_pat_|AIza|xoxb-|xoxp-|AKIA)[A-Za-z0-9_-]{10,})",
         )
         .unwrap()
-    });
+    })
+}
+
+fn redact_secrets(text: &str) -> String {
+    let re = secret_regex();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for cap in re.captures_iter(text) {
+        let Some(m) = cap.get(1) else {
+            continue;
+        };
+        if is_inside_env_placeholder(text, m.start()) || is_secret_uri_ref(text, m.start()) {
+            continue;
+        }
+        out.push_str(&text[last..m.start()]);
+        out.push_str("[REDACTED]");
+        last = m.end();
+    }
+    if last == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn format_snippet(raw: &str, max_chars: usize) -> String {
+    redact_secrets(raw).chars().take(max_chars).collect()
+}
+
+fn scan_exposed_secrets(files: &[&ContextFile], findings: &mut Vec<Finding>) {
+    let secret_re = secret_regex();
 
     for cf in files {
         if !secret_re.is_match(&cf.content) {
@@ -1168,9 +1275,20 @@ fn extract_disabled_rules(content: &str) -> HashSet<String> {
         .get_or_init(|| Regex::new(r"<!--\s*context-lint-disable\s+([^>]+?)\s*-->").unwrap());
     let mut disabled = HashSet::new();
     let mut fence: Option<char> = None;
+    let mut in_frontmatter = false;
 
-    for line in content.lines() {
+    for (idx, line) in content.lines().enumerate() {
         let stripped = line.trim();
+        if idx == 0 && stripped.trim_start_matches('\u{feff}').trim() == "---" {
+            in_frontmatter = true;
+            continue;
+        }
+        if in_frontmatter {
+            if stripped == "---" || stripped == "..." {
+                in_frontmatter = false;
+            }
+            continue;
+        }
         if let Some(fch) = fence {
             let marker = if fch == '`' { "```" } else { "~~~" };
             if stripped.starts_with(marker) {
@@ -1340,38 +1458,69 @@ pub fn analyze_context(
 }
 
 pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions) -> LintReport {
-    let filtered_files: Vec<ContextFile> = match opts.agent {
+    analyze_context_internal(files, opts, None)
+}
+
+pub fn analyze_context_with_config_finding(
+    files: &[ContextFile],
+    opts: &AnalyzeOptions,
+    cfg_finding: Option<Finding>,
+) -> LintReport {
+    analyze_context_internal(files, opts, Some(cfg_finding))
+}
+
+fn analyze_context_internal(
+    files: &[ContextFile],
+    opts: &AnalyzeOptions,
+    preloaded_cfg_finding: Option<Option<Finding>>,
+) -> LintReport {
+    let filtered_refs: Vec<&ContextFile> = match opts.agent {
         Some(target) => {
             let bit = target.bit();
             files
                 .iter()
                 .filter(|cf| (agent_mask_for_context_file(cf) & bit) != 0)
-                .cloned()
                 .collect()
         }
-        None => files.to_vec(),
+        None => files.iter().collect(),
     };
 
     let mut findings = Vec::new();
-    if let Some(root) = files.iter().find_map(|f| f.project_root.as_deref()) {
-        if let Some(cfg_finding) = validate_project_config(root) {
-            findings.push(cfg_finding);
+    match preloaded_cfg_finding {
+        Some(Some(cfg_finding)) => findings.push(cfg_finding),
+        Some(None) => {}
+        None => {
+            if let Some(root) = files.iter().find_map(|f| f.project_root.as_deref()) {
+                if let Some(cfg_finding) = validate_project_config(root) {
+                    findings.push(cfg_finding);
+                }
+            }
         }
     }
     let mut directives = Vec::new();
     let mut mcp_summary = Vec::new();
 
-    let instr_files: Vec<&ContextFile> = filtered_files
+    let instr_files: Vec<&ContextFile> = filtered_refs
         .iter()
+        .copied()
         .filter(|f| f.kind == "instructions")
         .collect();
-    let skill_files: Vec<&ContextFile> = filtered_files
+    let skill_files: Vec<&ContextFile> = filtered_refs
         .iter()
+        .copied()
         .filter(|f| f.kind == "skill")
         .collect();
-    let mcp_files: Vec<&ContextFile> = filtered_files.iter().filter(|f| f.kind == "mcp").collect();
+    let mcp_files: Vec<&ContextFile> = filtered_refs
+        .iter()
+        .copied()
+        .filter(|f| f.kind == "mcp")
+        .collect();
 
-    for cf in filtered_files.iter().filter(|f| f.kind == "broken_symlink") {
+    for cf in filtered_refs
+        .iter()
+        .copied()
+        .filter(|f| f.kind == "broken_symlink")
+    {
         findings.push(Finding {
             severity: "warning".into(),
             code: "BROKEN_SYMLINK".into(),
@@ -1406,6 +1555,7 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
     }
 
     scan_exposed_secrets(&instr_files, &mut findings);
+    scan_exposed_secrets(&skill_files, &mut findings);
     scan_exposed_secrets(&mcp_files, &mut findings);
 
     let mut skill_meta_tokens_by_path: HashMap<&str, usize> = HashMap::new();
@@ -1489,18 +1639,18 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
     static CUE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     let cue_prefix_re = CUE_PREFIX_RE.get_or_init(|| {
         Regex::new(
-            r"^(?:(?:always|never|do not|don t|use|prefer|must|require|avoid|forbid|prohibit|siempre|nunca|usa|utiliza|prefiere|debes|no uses|no utilices|evita|prohibido)\s+)+",
+            r"^(?:(?:always|never|do not|don t|must not|mustn t|should not|shouldn t|cannot|can t|use|prefer|must|require|avoid|forbid|prohibit|siempre|nunca|usa|utiliza|prefiere|debes|no uses|no utilices|no hagas|no ejecutes|no pongas|no guardes|no subas|evita|prohibido)\s+)+",
         )
         .unwrap()
     });
-    let mut seen_norm: HashMap<String, Directive> = HashMap::new();
+    let mut seen_norm: HashMap<String, &Directive> = HashMap::new();
     let mut core_entries: Vec<(&Directive, String)> = Vec::new();
     for d in &directives {
         let core = cue_prefix_re.replace(&d.normalized, "").to_string();
         if core.chars().count() < 12 {
             continue;
         }
-        if let Some(prev) = seen_norm.get(&core) {
+        if let Some(&prev) = seen_norm.get(&core) {
             if prev.polarity == d.polarity {
                 if prev.source != d.source {
                     findings.push(Finding {
@@ -1508,7 +1658,7 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
                         code: "DUP_RULE".into(),
                         message: format!(
                             "Duplicate rule in two files: \"{}\"",
-                            d.raw.chars().take(70).collect::<String>()
+                            format_snippet(&d.raw, 70)
                         ),
                         files: vec![
                             format!("{}:{}", prev.source, prev.line_no),
@@ -1522,8 +1672,8 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
                     code: "CONFLICT_POLARITY".into(),
                     message: format!(
                         "Conflicting rules on same instruction: \"{}\" vs \"{}\"",
-                        prev.raw.chars().take(55).collect::<String>(),
-                        d.raw.chars().take(55).collect::<String>()
+                        format_snippet(&prev.raw, 55),
+                        format_snippet(&d.raw, 55)
                     ),
                     files: vec![
                         format!("{}:{}", prev.source, prev.line_no),
@@ -1532,7 +1682,7 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
                 });
             }
         } else {
-            seen_norm.insert(core.clone(), d.clone());
+            seen_norm.insert(core.clone(), d);
         }
         core_entries.push((d, core));
     }
@@ -1573,8 +1723,8 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
                         message: format!(
                             "Near-duplicate rule ({:.0}% similarity) in two files: \"{}\" vs \"{}\"",
                             sim * 100.0,
-                            d1.raw.chars().take(50).collect::<String>(),
-                            d2.raw.chars().take(50).collect::<String>()
+                            format_snippet(&d1.raw, 50),
+                            format_snippet(&d2.raw, 50)
                         ),
                         files: vec![
                             format!("{}:{}", d1.source, d1.line_no),
@@ -1836,20 +1986,20 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
         );
     }
 
-    let mut disabled_by_file: HashMap<String, HashSet<String>> = HashMap::new();
-    for cf in &filtered_files {
+    let mut disabled_by_file: HashMap<&str, HashSet<String>> = HashMap::new();
+    for cf in &filtered_refs {
         if cf.kind == "instructions" || cf.kind == "skill" {
             let disabled = extract_disabled_rules(&cf.content);
             if !disabled.is_empty() {
-                disabled_by_file.insert(cf.path.clone(), disabled.clone());
                 for alias in &cf.aliases {
-                    disabled_by_file.insert(alias.clone(), disabled.clone());
+                    disabled_by_file.insert(alias.as_str(), disabled.clone());
                 }
+                disabled_by_file.insert(cf.path.as_str(), disabled);
             }
         }
     }
 
-    let known_paths: HashSet<&str> = filtered_files.iter().map(|f| f.path.as_str()).collect();
+    let known_paths: HashSet<&str> = filtered_refs.iter().map(|f| f.path.as_str()).collect();
     findings.retain(|f| {
         if opts
             .ignore_rules
@@ -1871,9 +2021,11 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
 
     let instruction_file_count = instr_files.len();
     let skill_file_count = skill_files.len();
+    let project_root = files.iter().find_map(|f| f.project_root.clone());
+    let report_files: Vec<ContextFile> = filtered_refs.into_iter().cloned().collect();
 
     LintReport {
-        files: filtered_files,
+        files: report_files,
         mcp_servers: mcp_summary,
         summary: Summary {
             instruction_files: instruction_file_count,
@@ -1888,6 +2040,7 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
         },
         per_agent,
         findings,
+        project_root,
     }
     .with_mcp_count()
 }
@@ -1903,6 +2056,8 @@ fn sarif_uri(path: &str, project_root: Option<&Path>) -> String {
                 return rel.to_string_lossy().replace('\\', "/");
             }
         }
+    } else if path.ends_with("/.contextlint.toml") || path.ends_with("\\.contextlint.toml") {
+        return ".contextlint.toml".to_string();
     }
     path.replace('\\', "/")
 }
@@ -1914,7 +2069,10 @@ impl LintReport {
     }
 
     pub fn to_sarif(&self) -> serde_json::Value {
-        let project_root = self.files.iter().find_map(|f| f.project_root.as_deref());
+        let project_root = self
+            .project_root
+            .as_deref()
+            .or_else(|| self.files.iter().find_map(|f| f.project_root.as_deref()));
         let known_paths: HashSet<&str> = self.files.iter().map(|f| f.path.as_str()).collect();
         let mut seen_rules: BTreeMap<&str, ()> = BTreeMap::new();
         for f in &self.findings {
@@ -1981,5 +2139,55 @@ impl LintReport {
                 }
             ]
         })
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn neg_re_classifies_must_not_and_spanish_prohibitions_as_negative() {
+        for line in [
+            "- You must not commit secrets",
+            "- You should not commit secrets",
+            "- You shouldn't commit secrets",
+            "- You cannot commit secrets",
+            "- You can't commit secrets",
+            "- No hagas commit de secretos",
+            "- No ejecutes comandos destructivos",
+            "- No pongas claves en el repo",
+            "- No guardes tokens en texto plano",
+            "- No subas credenciales a git",
+        ] {
+            let dirs = extract_directives(line, "CLAUDE.md");
+            assert_eq!(dirs.len(), 1, "expected 1 directive for: {}", line);
+            assert_eq!(dirs[0].polarity, '-', "expected '-' polarity for: {}", line);
+        }
+    }
+
+    #[test]
+    fn extract_disabled_rules_skips_yaml_frontmatter() {
+        let content = "---\nname: demo\nnote: <!-- context-lint-disable ALL -->\n---\n# Body\n<!-- context-lint-disable DUP_RULE -->\n";
+        let disabled = extract_disabled_rules(content);
+        assert!(!disabled.contains("ALL"));
+        assert!(disabled.contains("DUP_RULE"));
+    }
+
+    #[test]
+    fn parse_skill_frontmatter_handles_leading_bom() {
+        let content = "\u{feff}---\nname: bom-skill\ndescription: Works with BOM\n---\n# Body\n";
+        let meta = parse_skill_frontmatter(content);
+        assert!(meta.has_frontmatter);
+        assert_eq!(meta.name.as_deref(), Some("bom-skill"));
+        assert_eq!(meta.description.as_deref(), Some("Works with BOM"));
+    }
+
+    #[test]
+    fn sarif_uri_relativizes_contextlint_toml_without_project_root() {
+        assert_eq!(
+            sarif_uri("/tmp/some-project/.contextlint.toml", None),
+            ".contextlint.toml"
+        );
     }
 }

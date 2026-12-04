@@ -1,8 +1,8 @@
 mod analyzer;
 
 use analyzer::{
-    analyze_context_with_options, discover_context_files, fix_dual_root_instructions,
-    load_project_config, validate_project_config, Agent, AnalyzeOptions, FixStatus, LintReport,
+    analyze_context_with_config_finding, discover_context_files, fix_dual_root_instructions,
+    load_project_config_checked, Agent, AnalyzeOptions, FixStatus, LintReport,
 };
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
@@ -178,7 +178,7 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     let root = std::fs::canonicalize(&cli.path).unwrap_or(cli.path);
-    let config = load_project_config(&root);
+    let (config, cfg_finding) = load_project_config_checked(&root);
 
     let mut files = discover_context_files(&root, !cli.no_global, None);
     let format = if cli.json {
@@ -254,11 +254,9 @@ fn main() -> ExitCode {
         agent: cli.agent.into_agent(),
         ignore_rules: config.ignore_rules,
     };
-    let mut report = analyze_context_with_options(&files, &opts);
-    if files.is_empty() {
-        if let Some(cfg_finding) = validate_project_config(&root) {
-            report.findings.push(cfg_finding);
-        }
+    let mut report = analyze_context_with_config_finding(&files, &opts, cfg_finding);
+    if report.project_root.is_none() {
+        report.project_root = Some(root);
     }
 
     match format {

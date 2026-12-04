@@ -887,7 +887,18 @@ fn unknown_field_in_contextlint_toml_emits_invalid_config() {
     fs::write(proj.path().join("CLAUDE.md"), "- Always run tests.\n").unwrap();
 
     let files = discover_context_files(proj.path(), false, None);
-    let report = analyze_context(&files, 400, 1500);
+    let (_cfg, cfg_finding) = analyzer::load_project_config_checked(proj.path());
+    assert!(cfg_finding.is_some());
+    let report = analyzer::analyze_context_with_config_finding(
+        &files,
+        &AnalyzeOptions {
+            max_tokens_warn: 400,
+            max_tokens_err: 1500,
+            ignore_rules: Vec::new(),
+            agent: None,
+        },
+        cfg_finding,
+    );
     assert!(
         report.findings.iter().any(|f| f.code == "INVALID_CONFIG"),
         "expected INVALID_CONFIG for unknown field, got: {:?}",

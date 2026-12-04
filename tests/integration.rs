@@ -760,3 +760,21 @@ fn inline_disable_inside_code_block_is_ignored_and_sarif_uses_relative_uris() {
         .unwrap();
     assert_eq!(uri, "CLAUDE.md");
 }
+
+#[test]
+fn fix_dual_root_dry_run_and_content_differs_cross_platform() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::write(root.join("CLAUDE.md"), "# Rules\nUse pnpm.\r\n").unwrap();
+    fs::write(root.join("AGENTS.md"), "# Rules\nUse pnpm.\n").unwrap();
+
+    let files = discover_context_files(root, false);
+    let status = fix_dual_root_instructions(&files, true).unwrap();
+    assert!(matches!(status, FixStatus::DryRun { .. }));
+
+    fs::write(root.join("AGENTS.md"), "# Rules\nUse npm.\n").unwrap();
+    let files_diff = discover_context_files(root, false);
+    let diff_status = fix_dual_root_instructions(&files_diff, false).unwrap();
+    assert!(matches!(diff_status, FixStatus::ContentDiffers { .. }));
+}

@@ -1,6 +1,6 @@
 use regex::Regex;
-use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -67,11 +67,66 @@ pub struct Summary {
     pub est_total_startup_tokens: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Agent {
+    Claude,
+    Codex,
+    Gemini,
+    Cursor,
+    Copilot,
+    Antigravity,
+}
+
+impl Agent {
+    pub const ALL: [Agent; 6] = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Gemini,
+        Agent::Cursor,
+        Agent::Copilot,
+        Agent::Antigravity,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Gemini => "gemini",
+            Agent::Cursor => "cursor",
+            Agent::Copilot => "copilot",
+            Agent::Antigravity => "antigravity",
+        }
+    }
+
+    fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProjectConfig {
+    pub warn_tokens: Option<usize>,
+    pub err_tokens: Option<usize>,
+    #[serde(default)]
+    pub ignore_rules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AnalyzeOptions {
+    pub max_tokens_warn: usize,
+    pub max_tokens_err: usize,
+    pub agent: Option<Agent>,
+    pub ignore_rules: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LintReport {
     pub files: Vec<ContextFile>,
     pub mcp_servers: Vec<McpServerInfo>,
     pub summary: Summary,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_agent: BTreeMap<String, Summary>,
     pub findings: Vec<Finding>,
 }
 
@@ -506,64 +561,13 @@ fn extract_directives(text: &str, source: &str) -> Vec<Directive> {
 
 /// Strip `//` line comments, `/* */` block comments, and trailing commas outside JSON strings.
 fn strip_jsonc(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let mut no_comments = String::with_capacity(input.len());
-    let mut i = 0;
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
     let mut in_string = false;
     let mut escape = false;
+    let mut pending_comma = false;
 
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_string {
-            no_comments.push(ch);
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if ch == '"' {
-            in_string = true;
-            no_comments.push(ch);
-            i += 1;
-            continue;
-        }
-
-        if ch == '/' && i + 1 < chars.len() {
-            if chars[i + 1] == '/' {
-                i += 2;
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if chars[i + 1] == '*' {
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(chars.len());
-                continue;
-            }
-        }
-
-        no_comments.push(ch);
-        i += 1;
-    }
-
-    let nc_chars: Vec<char> = no_comments.chars().collect();
-    let mut out = String::with_capacity(no_comments.len());
-    let mut j = 0;
-    in_string = false;
-    escape = false;
-
-    while j < nc_chars.len() {
-        let ch = nc_chars[j];
+    while let Some(ch) = chars.next() {
         if in_string {
             out.push(ch);
             if escape {
@@ -573,30 +577,66 @@ fn strip_jsonc(input: &str) -> String {
             } else if ch == '"' {
                 in_string = false;
             }
-            j += 1;
             continue;
         }
 
-        if ch == '"' {
-            in_string = true;
+        if ch == '/' {
+            if let Some(&next) = chars.peek() {
+                if next == '/' {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if next == '*' {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if ch.is_whitespace() {
             out.push(ch);
-            j += 1;
             continue;
         }
 
         if ch == ',' {
-            let mut k = j + 1;
-            while k < nc_chars.len() && nc_chars[k].is_whitespace() {
-                k += 1;
+            if pending_comma {
+                out.push(',');
             }
-            if k < nc_chars.len() && (nc_chars[k] == '}' || nc_chars[k] == ']') {
-                j += 1;
-                continue;
-            }
+            pending_comma = true;
+            continue;
         }
 
+        if ch == '}' || ch == ']' {
+            pending_comma = false;
+            out.push(ch);
+            continue;
+        }
+
+        if pending_comma {
+            out.push(',');
+            pending_comma = false;
+        }
+
+        if ch == '"' {
+            in_string = true;
+        }
         out.push(ch);
-        j += 1;
+    }
+
+    if pending_comma {
+        out.push(',');
     }
 
     out
@@ -816,21 +856,511 @@ fn heavy_mcp_hint(name: &str) -> (usize, Option<&'static str>) {
     (DEFAULT_MCP_OVERHEAD, None)
 }
 
+fn load_project_config_checked(project_root: &Path) -> (ProjectConfig, Option<Finding>) {
+    let cfg_path = project_root.join(".contextlint.toml");
+    let Some(content) = read_text_capped(&cfg_path) else {
+        return (ProjectConfig::default(), None);
+    };
+    match toml::from_str::<ProjectConfig>(&content) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (
+            ProjectConfig::default(),
+            Some(Finding {
+                severity: "warning".into(),
+                code: "INVALID_CONFIG".into(),
+                message: format!("Invalid TOML in .contextlint.toml: {}", err),
+                files: vec![cfg_path.to_string_lossy().into_owned()],
+            }),
+        ),
+    }
+}
+
+pub fn load_project_config(project_root: &Path) -> ProjectConfig {
+    load_project_config_checked(project_root).0
+}
+
+pub fn validate_project_config(project_root: &Path) -> Option<Finding> {
+    load_project_config_checked(project_root).1
+}
+
+fn agents_for_path(path_str: &str, kind: &str) -> Vec<Agent> {
+    let p = path_str.replace('\\', "/");
+    match kind {
+        "skill" => {
+            if p.contains("/.agents/skills/") {
+                Agent::ALL.to_vec()
+            } else if p.contains("/.claude/skills/") {
+                vec![Agent::Claude]
+            } else if p.contains("/.codex/skills/") {
+                vec![Agent::Codex]
+            } else if p.contains("/.gemini/config/skills/") {
+                vec![Agent::Gemini]
+            } else if p.contains("/.gemini/antigravity/skills/") {
+                vec![Agent::Antigravity]
+            } else {
+                Vec::new()
+            }
+        }
+        "mcp" => {
+            if p.ends_with("/.mcp.json")
+                || p == ".mcp.json"
+                || p.ends_with("/.claude.json")
+                || p.ends_with("/.claude/settings.json")
+            {
+                vec![Agent::Claude]
+            } else if p.ends_with("/.vscode/mcp.json") {
+                vec![Agent::Copilot]
+            } else if p.ends_with("/.cursor/mcp.json") {
+                vec![Agent::Cursor]
+            } else if p.ends_with("/.codex/config.toml") {
+                vec![Agent::Codex]
+            } else if p.ends_with("/.gemini/settings.json")
+                || p.ends_with("/.gemini/config/mcp_config.json")
+            {
+                vec![Agent::Gemini]
+            } else if p.ends_with("/.gemini/antigravity/mcp_config.json") {
+                vec![Agent::Antigravity]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => {
+            if p.ends_with("/CLAUDE.md")
+                || p == "CLAUDE.md"
+                || p.ends_with("/CLAUDE.local.md")
+                || p == "CLAUDE.local.md"
+                || p.contains("/.claude/rules/")
+            {
+                vec![Agent::Claude]
+            } else if p.ends_with("/.codex/AGENTS.md") || p.ends_with("/.codex/AGENTS.override.md")
+            {
+                vec![Agent::Codex]
+            } else if p.ends_with("/AGENTS.md")
+                || p == "AGENTS.md"
+                || p.ends_with("/AGENTS.override.md")
+                || p == "AGENTS.override.md"
+            {
+                vec![
+                    Agent::Codex,
+                    Agent::Cursor,
+                    Agent::Copilot,
+                    Agent::Antigravity,
+                ]
+            } else if p.ends_with("/GEMINI.md") || p == "GEMINI.md" {
+                vec![Agent::Gemini, Agent::Antigravity]
+            } else if p.ends_with("/.cursorrules")
+                || p == ".cursorrules"
+                || p.contains("/.cursor/rules/")
+            {
+                vec![Agent::Cursor]
+            } else if p.ends_with("/.github/copilot-instructions.md")
+                || p.contains("/.github/instructions/")
+            {
+                vec![Agent::Copilot]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn agents_for_context_file(cf: &ContextFile) -> HashSet<Agent> {
+    let mut set = HashSet::new();
+    for a in agents_for_path(&cf.path, &cf.kind) {
+        set.insert(a);
+    }
+    for alias in &cf.aliases {
+        for a in agents_for_path(alias, &cf.kind) {
+            set.insert(a);
+        }
+    }
+    set
+}
+
+fn agent_mask_for_context_file(cf: &ContextFile) -> u8 {
+    let mut mask = 0u8;
+    for a in agents_for_path(&cf.path, &cf.kind) {
+        mask |= a.bit();
+    }
+    for alias in &cf.aliases {
+        for a in agents_for_path(alias, &cf.kind) {
+            mask |= a.bit();
+        }
+    }
+    mask
+}
+
+#[derive(Debug, Default)]
+struct SkillMeta {
+    has_frontmatter: bool,
+    name: Option<String>,
+    description: Option<String>,
+}
+
+fn unquote_yaml(val: &str) -> String {
+    let t = val.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_skill_frontmatter(content: &str) -> SkillMeta {
+    let mut lines = content.lines();
+    let Some(first) = lines.next() else {
+        return SkillMeta::default();
+    };
+    if first.trim().trim_start_matches('\u{feff}') != "---" {
+        return SkillMeta::default();
+    }
+
+    let mut meta = SkillMeta {
+        has_frontmatter: true,
+        name: None,
+        description: None,
+    };
+    let mut current_key: Option<&str> = None;
+    let mut buf: Vec<String> = Vec::new();
+
+    let flush_key = |key: &mut Option<&str>, buf: &mut Vec<String>, meta: &mut SkillMeta| {
+        if let Some(k) = key.take() {
+            let joined = buf.join(" ").trim().to_string();
+            if !joined.is_empty() {
+                match k {
+                    "name" => meta.name = Some(joined),
+                    "description" => meta.description = Some(joined),
+                    _ => {}
+                }
+            }
+            buf.clear();
+        }
+    };
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            flush_key(&mut current_key, &mut buf, &mut meta);
+            break;
+        }
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        if is_indented && current_key.is_some() {
+            if !trimmed.is_empty() {
+                buf.push(trimmed.to_string());
+            }
+            continue;
+        }
+        flush_key(&mut current_key, &mut buf, &mut meta);
+
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "name" || key == "description" {
+                if val.is_empty() || val == "|" || val == ">" || val == "|-" || val == ">-" {
+                    current_key = Some(if key == "name" { "name" } else { "description" });
+                } else {
+                    let unquoted = unquote_yaml(val);
+                    if !unquoted.is_empty() {
+                        if key == "name" {
+                            meta.name = Some(unquoted);
+                        } else {
+                            meta.description = Some(unquoted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flush_key(&mut current_key, &mut buf, &mut meta);
+    meta
+}
+
+fn skill_metadata_tokens(meta: &SkillMeta) -> usize {
+    let mut parts = Vec::new();
+    if let Some(n) = &meta.name {
+        parts.push(n.as_str());
+    }
+    if let Some(d) = &meta.description {
+        parts.push(d.as_str());
+    }
+    if parts.is_empty() {
+        80
+    } else {
+        estimate_tokens(&parts.join(": "))
+    }
+}
+
+fn is_inside_env_placeholder(line: &str, byte_idx: usize) -> bool {
+    let before = &line[..byte_idx];
+    let Some(open) = before.rfind("${") else {
+        return false;
+    };
+    if before[open + 2..].contains('}') {
+        return false;
+    }
+    let after = &line[byte_idx..];
+    match (after.find('}'), after.find("${")) {
+        (Some(close_idx), Some(next_open_idx)) => close_idx < next_open_idx,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+fn is_secret_uri_ref(line: &str, byte_idx: usize) -> bool {
+    let before = &line[..byte_idx];
+    let token_start = before
+        .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=' || c == '`')
+        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    before[token_start..].contains("secret://")
+}
+
+fn scan_exposed_secrets(files: &[&ContextFile], findings: &mut Vec<Finding>) {
+    static SECRET_RE: OnceLock<Regex> = OnceLock::new();
+    let secret_re = SECRET_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^A-Za-z0-9_])((?:sk-ant-|sk-|ghp_|gho_|github_pat_|AIza|xoxb-|xoxp-|AKIA)[A-Za-z0-9_-]{10,})",
+        )
+        .unwrap()
+    });
+
+    for cf in files {
+        if !secret_re.is_match(&cf.content) {
+            continue;
+        }
+        for (idx, line) in cf.content.lines().enumerate() {
+            for cap in secret_re.captures_iter(line) {
+                let Some(m) = cap.get(1) else {
+                    continue;
+                };
+                if is_inside_env_placeholder(line, m.start()) || is_secret_uri_ref(line, m.start())
+                {
+                    continue;
+                }
+                findings.push(Finding {
+                    severity: "error".into(),
+                    code: "EXPOSED_SECRET".into(),
+                    message: format!(
+                        "Potential exposed credential detected in {}:{}. Store secrets in agent-vault (secret://...) or environment variables (${{...}}) instead.",
+                        cf.file_name,
+                        idx + 1
+                    ),
+                    files: vec![format!("{}:{}", cf.path, idx + 1)],
+                });
+                break;
+            }
+        }
+    }
+}
+
+fn extract_disabled_rules(content: &str) -> HashSet<String> {
+    static DISABLE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = DISABLE_RE.get_or_init(|| {
+        Regex::new(r"<!--\s*context-lint-disable\s+([^>]+?)\s*-->").unwrap()
+    });
+    let mut disabled = HashSet::new();
+    let mut fence: Option<char> = None;
+
+    for line in content.lines() {
+        let stripped = line.trim();
+        if let Some(fch) = fence {
+            let marker = if fch == '`' { "```" } else { "~~~" };
+            if stripped.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if stripped.starts_with("```") {
+            fence = Some('`');
+            continue;
+        }
+        if stripped.starts_with("~~~") {
+            fence = Some('~');
+            continue;
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            continue;
+        }
+
+        for cap in re.captures_iter(line) {
+            if let Some(list) = cap.get(1) {
+                for item in list.as_str().split(|c: char| c == ',' || c.is_whitespace()) {
+                    let code = item.trim().to_uppercase();
+                    if !code.is_empty() {
+                        disabled.insert(code);
+                    }
+                }
+            }
+        }
+    }
+    disabled
+}
+
+fn split_file_ref<'a>(
+    file_ref: &'a str,
+    known_paths: &HashSet<&str>,
+) -> (&'a str, Option<usize>) {
+    if known_paths.contains(file_ref) {
+        return (file_ref, None);
+    }
+    if let Some((prefix, suffix)) = file_ref.rsplit_once(':') {
+        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(line) = suffix.parse::<usize>() {
+                return (prefix, Some(line));
+            }
+        }
+    }
+    (file_ref, None)
+}
+
+fn is_root_project_instruction(cf: &ContextFile, expected_name: &str) -> bool {
+    if cf.kind != "instructions" || cf.scope != "project" || cf.file_name != expected_name {
+        return false;
+    }
+    match &cf.project_root {
+        Some(root) => Path::new(&cf.path) == root.join(expected_name),
+        None => cf.path == expected_name,
+    }
+}
+
+fn atomic_symlink(target: &str, link_path: &Path) -> Result<(), String> {
+    let parent = link_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        link_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("context-lint"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let _ = fs::remove_file(&tmp_path);
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &tmp_path)
+        .map_err(|e| format!("Failed to create symlink {}: {}", tmp_path.display(), e))?;
+
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target, &tmp_path)
+        .map_err(|e| format!("Failed to create symlink {}: {}", tmp_path.display(), e))?;
+
+    if let Err(e) = fs::rename(&tmp_path, link_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to replace {} with symlink: {}",
+            link_path.display(),
+            e
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FixStatus {
+    NoDualRoot,
+    Fixed { claude_path: PathBuf, agents_path: PathBuf },
+    DryRun { claude_path: PathBuf, agents_path: PathBuf },
+    ContentDiffers { claude_path: PathBuf, agents_path: PathBuf },
+}
+
+pub fn fix_dual_root_instructions(files: &[ContextFile], dry_run: bool) -> Result<FixStatus, String> {
+    let proj_claude = files
+        .iter()
+        .find(|f| is_root_project_instruction(f, "CLAUDE.md"));
+    let proj_agents = files
+        .iter()
+        .find(|f| is_root_project_instruction(f, "AGENTS.md"));
+
+    let (Some(cf), Some(af)) = (proj_claude, proj_agents) else {
+        return Ok(FixStatus::NoDualRoot);
+    };
+    if cf.is_symlink || af.is_symlink {
+        return Ok(FixStatus::NoDualRoot);
+    }
+
+    let claude_path = PathBuf::from(&cf.path);
+    let agents_path = PathBuf::from(&af.path);
+
+    let claude_norm = cf.content.replace("\r\n", "\n");
+    let agents_norm = af.content.replace("\r\n", "\n");
+    if claude_norm.trim() != agents_norm.trim() {
+        return Ok(FixStatus::ContentDiffers {
+            claude_path,
+            agents_path,
+        });
+    }
+
+    if dry_run {
+        return Ok(FixStatus::DryRun {
+            claude_path,
+            agents_path,
+        });
+    }
+
+    atomic_symlink("AGENTS.md", &claude_path)?;
+
+    Ok(FixStatus::Fixed {
+        claude_path,
+        agents_path,
+    })
+}
+
+#[allow(dead_code)]
 pub fn analyze_context(
     files: &[ContextFile],
     max_tokens_warn: usize,
     max_tokens_err: usize,
 ) -> LintReport {
+    analyze_context_with_options(
+        files,
+        &AnalyzeOptions {
+            max_tokens_warn,
+            max_tokens_err,
+            agent: None,
+            ignore_rules: Vec::new(),
+        },
+    )
+}
+
+pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions) -> LintReport {
+    let filtered_files: Vec<ContextFile> = match opts.agent {
+        Some(target) => {
+            let bit = target.bit();
+            files
+                .iter()
+                .filter(|cf| (agent_mask_for_context_file(cf) & bit) != 0)
+                .cloned()
+                .collect()
+        }
+        None => files.to_vec(),
+    };
+
     let mut findings = Vec::new();
+    if let Some(root) = files.iter().find_map(|f| f.project_root.as_deref()) {
+        if let Some(cfg_finding) = validate_project_config(root) {
+            findings.push(cfg_finding);
+        }
+    }
     let mut directives = Vec::new();
     let mut mcp_summary = Vec::new();
 
-    let instr_files: Vec<&ContextFile> =
-        files.iter().filter(|f| f.kind == "instructions").collect();
-    let skill_files: Vec<&ContextFile> = files.iter().filter(|f| f.kind == "skill").collect();
-    let mcp_files: Vec<&ContextFile> = files.iter().filter(|f| f.kind == "mcp").collect();
+    let instr_files: Vec<&ContextFile> = filtered_files
+        .iter()
+        .filter(|f| f.kind == "instructions")
+        .collect();
+    let skill_files: Vec<&ContextFile> = filtered_files
+        .iter()
+        .filter(|f| f.kind == "skill")
+        .collect();
+    let mcp_files: Vec<&ContextFile> = filtered_files
+        .iter()
+        .filter(|f| f.kind == "mcp")
+        .collect();
 
-    for cf in files.iter().filter(|f| f.kind == "broken_symlink") {
+    for cf in filtered_files.iter().filter(|f| f.kind == "broken_symlink") {
         findings.push(Finding {
             severity: "warning".into(),
             code: "BROKEN_SYMLINK".into(),
@@ -840,7 +1370,7 @@ pub fn analyze_context(
     }
 
     for cf in &instr_files {
-        if cf.est_tokens >= max_tokens_err {
+        if cf.est_tokens >= opts.max_tokens_err {
             findings.push(Finding {
                 severity: "error".into(),
                 code: "BLOAT_ERR".into(),
@@ -850,13 +1380,13 @@ pub fn analyze_context(
                 ),
                 files: vec![cf.path.clone()],
             });
-        } else if cf.est_tokens >= max_tokens_warn {
+        } else if cf.est_tokens >= opts.max_tokens_warn {
             findings.push(Finding {
                 severity: "warning".into(),
                 code: "BLOAT_WARN".into(),
                 message: format!(
                     "{} ({}) exceeds recommended {} tokens ({} est. tokens, {} lines).",
-                    cf.file_name, cf.scope, max_tokens_warn, cf.est_tokens, cf.lines
+                    cf.file_name, cf.scope, opts.max_tokens_warn, cf.est_tokens, cf.lines
                 ),
                 files: vec![cf.path.clone()],
             });
@@ -864,12 +1394,76 @@ pub fn analyze_context(
         directives.extend(extract_directives(&cf.content, &cf.path));
     }
 
+    scan_exposed_secrets(&instr_files, &mut findings);
+    scan_exposed_secrets(&mcp_files, &mut findings);
+
+    let mut skill_meta_tokens_by_path: HashMap<&str, usize> = HashMap::new();
+    let mut skills_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut total_skill_meta_tokens = 0usize;
+
+    for sf in &skill_files {
+        let meta = parse_skill_frontmatter(&sf.content);
+        let tok = skill_metadata_tokens(&meta);
+        total_skill_meta_tokens += tok;
+        skill_meta_tokens_by_path.insert(sf.path.as_str(), tok);
+
+        if !meta.has_frontmatter || meta.name.is_none() || meta.description.is_none() {
+            let mut missing = Vec::new();
+            if meta.name.is_none() {
+                missing.push("name");
+            }
+            if meta.description.is_none() {
+                missing.push("description");
+            }
+            let msg = if !meta.has_frontmatter {
+                format!(
+                    "Skill {} is missing YAML frontmatter (requires name and description).",
+                    sf.path
+                )
+            } else {
+                format!(
+                    "Skill {} is missing frontmatter field(s): {}.",
+                    sf.path,
+                    missing.join(", ")
+                )
+            };
+            findings.push(Finding {
+                severity: "warning".into(),
+                code: "SKILL_FRONTMATTER".into(),
+                message: msg,
+                files: vec![sf.path.clone()],
+            });
+        }
+
+        if let Some(name) = meta.name {
+            skills_by_name
+                .entry(name.trim().to_lowercase())
+                .or_default()
+                .push(sf.path.clone());
+        }
+    }
+
+    for (name, paths) in skills_by_name {
+        if paths.len() > 1 {
+            findings.push(Finding {
+                severity: "warning".into(),
+                code: "DUP_SKILL".into(),
+                message: format!(
+                    "Duplicate skill '{}' found in {} skill directories.",
+                    name,
+                    paths.len()
+                ),
+                files: paths,
+            });
+        }
+    }
+
     let proj_claude = instr_files
         .iter()
-        .find(|f| f.scope == "project" && f.file_name == "CLAUDE.md");
+        .find(|f| is_root_project_instruction(f, "CLAUDE.md"));
     let proj_agents = instr_files
         .iter()
-        .find(|f| f.scope == "project" && f.file_name == "AGENTS.md");
+        .find(|f| is_root_project_instruction(f, "AGENTS.md"));
     if let (Some(cf), Some(af)) = (proj_claude, proj_agents) {
         if !cf.is_symlink && !af.is_symlink {
             findings.push(Finding {
@@ -889,6 +1483,7 @@ pub fn analyze_context(
         .unwrap()
     });
     let mut seen_norm: HashMap<String, Directive> = HashMap::new();
+    let mut core_entries: Vec<(&Directive, String)> = Vec::new();
     for d in &directives {
         let core = cue_prefix_re.replace(&d.normalized, "").to_string();
         if core.chars().count() < 12 {
@@ -926,7 +1521,57 @@ pub fn analyze_context(
                 });
             }
         } else {
-            seen_norm.insert(core, d.clone());
+            seen_norm.insert(core.clone(), d.clone());
+        }
+        core_entries.push((d, core));
+    }
+
+    let core_tokens: Vec<HashSet<&str>> = core_entries
+        .iter()
+        .map(|(_, core)| core.split_whitespace().collect())
+        .collect();
+
+    for i in 0..core_entries.len() {
+        let tokens_i = &core_tokens[i];
+        if tokens_i.len() < 4 {
+            continue;
+        }
+        let (d1, core1) = &core_entries[i];
+        for j in (i + 1)..core_entries.len() {
+            let tokens_j = &core_tokens[j];
+            if tokens_j.len() < 4 {
+                continue;
+            }
+            let min_len = tokens_i.len().min(tokens_j.len());
+            let max_len = tokens_i.len().max(tokens_j.len());
+            if min_len * 4 < max_len * 3 {
+                continue;
+            }
+            let (d2, core2) = &core_entries[j];
+            if d1.source == d2.source || d1.polarity != d2.polarity || core1 == core2 {
+                continue;
+            }
+            let inter = tokens_i.intersection(tokens_j).count();
+            let union = tokens_i.len() + tokens_j.len() - inter;
+            if union > 0 {
+                let sim = inter as f64 / union as f64;
+                if sim >= 0.75 {
+                    findings.push(Finding {
+                        severity: "warning".into(),
+                        code: "NEAR_DUP_RULE".into(),
+                        message: format!(
+                            "Near-duplicate rule ({:.0}% similarity) in two files: \"{}\" vs \"{}\"",
+                            sim * 100.0,
+                            d1.raw.chars().take(50).collect::<String>(),
+                            d2.raw.chars().take(50).collect::<String>()
+                        ),
+                        files: vec![
+                            format!("{}:{}", d1.source, d1.line_no),
+                            format!("{}:{}", d2.source, d2.line_no),
+                        ],
+                    });
+                }
+            }
         }
     }
 
@@ -1001,9 +1646,19 @@ pub fn analyze_context(
             .unwrap()
     });
 
+    let pos_directives: Vec<&Directive> = directives.iter().filter(|d| d.polarity == '+').collect();
+    let file_scopes_by_dir: Vec<HashSet<&'static str>> = pos_directives
+        .iter()
+        .map(|d| directive_scopes("file", &d.normalized))
+        .collect();
+    let resp_scopes_by_dir: Vec<HashSet<&'static str>> = pos_directives
+        .iter()
+        .map(|d| directive_scopes("response_language", &d.normalized))
+        .collect();
+
     for group in exclusive_groups {
         let mut matched: HashMap<&str, Vec<(&Directive, HashSet<&'static str>)>> = HashMap::new();
-        for d in directives.iter().filter(|d| d.polarity == '+') {
+        for (idx, &d) in pos_directives.iter().enumerate() {
             let text_for_group;
             let target_text = if group.name == "package_manager" {
                 text_for_group = npm_non_manager_re
@@ -1014,7 +1669,11 @@ pub fn analyze_context(
                 d.normalized.as_str()
             };
 
-            let scopes = directive_scopes(group.name, &d.normalized);
+            let scopes = if group.name == "response_language" {
+                &resp_scopes_by_dir[idx]
+            } else {
+                &file_scopes_by_dir[idx]
+            };
             for (opt_name, regexes) in &group.options {
                 if regexes.iter().any(|r| r.is_match(target_text)) {
                     matched
@@ -1069,8 +1728,9 @@ pub fn analyze_context(
     }
 
     for (mf, parsed) in parsed_mcps {
+        let is_claude_mcpjson = mf.file_name == ".mcp.json";
         for (srv, srv_scope) in parsed.servers {
-            if disabled_servers.contains(&srv) {
+            if is_claude_mcpjson && disabled_servers.contains(&srv) {
                 continue;
             }
             let (est, hint) = heavy_mcp_hint(&srv);
@@ -1098,14 +1758,113 @@ pub fn analyze_context(
     }
 
     let total_instr_tokens: usize = instr_files.iter().map(|f| f.est_tokens).sum();
-    let total_skill_meta_tokens = skill_files.len() * 80;
+
+    let instr_masks: Vec<u8> = instr_files
+        .iter()
+        .map(|cf| agent_mask_for_context_file(cf))
+        .collect();
+    let skill_masks: Vec<u8> = skill_files
+        .iter()
+        .map(|sf| agent_mask_for_context_file(sf))
+        .collect();
+    let mcp_masks_by_file: HashMap<&str, u8> = mcp_files
+        .iter()
+        .map(|mf| (mf.path.as_str(), agent_mask_for_context_file(mf)))
+        .collect();
+
+    let mut per_agent = BTreeMap::new();
+    for agent in Agent::ALL {
+        if let Some(target) = opts.agent {
+            if agent != target {
+                continue;
+            }
+        }
+        let bit = agent.bit();
+        let a_instr: Vec<&&ContextFile> = instr_files
+            .iter()
+            .zip(&instr_masks)
+            .filter(|(_, m)| (*m & bit) != 0)
+            .map(|(cf, _)| cf)
+            .collect();
+        let a_skills: Vec<&&ContextFile> = skill_files
+            .iter()
+            .zip(&skill_masks)
+            .filter(|(_, m)| (*m & bit) != 0)
+            .map(|(sf, _)| sf)
+            .collect();
+        let a_mcps: Vec<&McpServerInfo> = mcp_summary
+            .iter()
+            .filter(|m| {
+                (mcp_masks_by_file.get(m.file.as_str()).copied().unwrap_or(0) & bit) != 0
+            })
+            .collect();
+
+        if a_instr.is_empty() && a_skills.is_empty() && a_mcps.is_empty() {
+            continue;
+        }
+
+        let i_tok: usize = a_instr.iter().map(|f| f.est_tokens).sum();
+        let s_tok: usize = a_skills
+            .iter()
+            .map(|f| *skill_meta_tokens_by_path.get(f.path.as_str()).unwrap_or(&80))
+            .sum();
+        let m_tok: usize = a_mcps.iter().map(|m| m.est_tokens).sum();
+        per_agent.insert(
+            agent.as_str().to_string(),
+            Summary {
+                instruction_files: a_instr.len(),
+                skill_files: a_skills.len(),
+                mcp_servers: a_mcps.len(),
+                est_instruction_tokens: i_tok,
+                est_skill_metadata_tokens: s_tok,
+                est_mcp_schema_tokens: m_tok,
+                est_total_startup_tokens: i_tok + s_tok + m_tok,
+            },
+        );
+    }
+
+    let mut disabled_by_file: HashMap<String, HashSet<String>> = HashMap::new();
+    for cf in &filtered_files {
+        if cf.kind == "instructions" || cf.kind == "skill" {
+            let disabled = extract_disabled_rules(&cf.content);
+            if !disabled.is_empty() {
+                disabled_by_file.insert(cf.path.clone(), disabled.clone());
+                for alias in &cf.aliases {
+                    disabled_by_file.insert(alias.clone(), disabled.clone());
+                }
+            }
+        }
+    }
+
+    let known_paths: HashSet<&str> = filtered_files.iter().map(|f| f.path.as_str()).collect();
+    findings.retain(|f| {
+        if opts
+            .ignore_rules
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&f.code))
+        {
+            return false;
+        }
+        let code_upper = f.code.to_uppercase();
+        let inline_disabled = f.files.iter().any(|file_ref| {
+            let (path, _) = split_file_ref(file_ref, &known_paths);
+            disabled_by_file
+                .get(path)
+                .map(|set| set.contains("ALL") || set.contains(&code_upper))
+                .unwrap_or(false)
+        });
+        !inline_disabled
+    });
+
+    let instruction_file_count = instr_files.len();
+    let skill_file_count = skill_files.len();
 
     LintReport {
-        files: files.to_vec(),
+        files: filtered_files,
         mcp_servers: mcp_summary,
         summary: Summary {
-            instruction_files: instr_files.len(),
-            skill_files: skill_files.len(),
+            instruction_files: instruction_file_count,
+            skill_files: skill_file_count,
             mcp_servers: 0, // updated below
             est_instruction_tokens: total_instr_tokens,
             est_skill_metadata_tokens: total_skill_meta_tokens,
@@ -1114,14 +1873,100 @@ pub fn analyze_context(
                 + total_skill_meta_tokens
                 + total_mcp_tokens,
         },
+        per_agent,
         findings,
     }
     .with_mcp_count()
+}
+
+fn sarif_uri(path: &str, project_root: Option<&Path>) -> String {
+    if let Some(root) = project_root {
+        let p = Path::new(path);
+        if let Ok(rel) = p.strip_prefix(root) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+        if let (Ok(canon_p), Ok(canon_root)) = (fs::canonicalize(p), fs::canonicalize(root)) {
+            if let Ok(rel) = canon_p.strip_prefix(&canon_root) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+        }
+    }
+    path.replace('\\', "/")
 }
 
 impl LintReport {
     fn with_mcp_count(mut self) -> Self {
         self.summary.mcp_servers = self.mcp_servers.len();
         self
+    }
+
+    pub fn to_sarif(&self) -> serde_json::Value {
+        let project_root = self.files.iter().find_map(|f| f.project_root.as_deref());
+        let known_paths: HashSet<&str> = self.files.iter().map(|f| f.path.as_str()).collect();
+        let mut seen_rules: BTreeMap<&str, ()> = BTreeMap::new();
+        for f in &self.findings {
+            seen_rules.insert(f.code.as_str(), ());
+        }
+        let rules: Vec<serde_json::Value> = seen_rules
+            .keys()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "shortDescription": { "text": id }
+                })
+            })
+            .collect();
+
+        let results: Vec<serde_json::Value> = self
+            .findings
+            .iter()
+            .map(|f| {
+                let level = match f.severity.as_str() {
+                    "error" => "error",
+                    "warning" => "warning",
+                    _ => "note",
+                };
+                let locations: Vec<serde_json::Value> = f
+                    .files
+                    .iter()
+                    .map(|file_ref| {
+                        let (path, line) = split_file_ref(file_ref, &known_paths);
+                        let uri = sarif_uri(path, project_root);
+                        let mut phys = serde_json::json!({
+                            "artifactLocation": { "uri": uri }
+                        });
+                        if let Some(ln) = line {
+                            phys["region"] = serde_json::json!({ "startLine": ln });
+                        }
+                        serde_json::json!({ "physicalLocation": phys })
+                    })
+                    .collect();
+
+                serde_json::json!({
+                    "ruleId": f.code,
+                    "level": level,
+                    "message": { "text": f.message },
+                    "locations": locations
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "name": "context-lint",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "informationUri": "https://github.com/alexisrazok/context-lint",
+                            "rules": rules
+                        }
+                    },
+                    "results": results
+                }
+            ]
+        })
     }
 }

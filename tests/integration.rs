@@ -937,3 +937,34 @@ fn broken_symlink_contextlint_toml_emits_invalid_config_and_clean_sarif() {
         .unwrap();
     assert_eq!(uri, ".contextlint.toml");
 }
+
+#[test]
+fn invalid_codex_toml_redacts_secrets_in_invalid_mcp_config() {
+    let proj = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let codex_dir = home.path().join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(
+        codex_dir.join("config.toml"),
+        "[mcp_servers.demo]\napi_key = sk-1234567890abcdef\n",
+    )
+    .unwrap();
+
+    let files = discover_context_files(proj.path(), true, Some(home.path()));
+    let report = analyze_context(&files, 400, 1500);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "INVALID_MCP_CONFIG")
+        .expect("expected INVALID_MCP_CONFIG for malformed .codex/config.toml");
+    assert!(
+        finding.message.contains("[REDACTED]"),
+        "expected redacted secret in message, got: {}",
+        finding.message
+    );
+    assert!(
+        !finding.message.contains("sk-1234567890abcdef"),
+        "secret leaked in INVALID_MCP_CONFIG message: {}",
+        finding.message
+    );
+}

@@ -473,6 +473,11 @@ fn extract_directives(text: &str, source: &str) -> Vec<Directive> {
     let mut in_frontmatter = false;
 
     for (idx, line) in text.lines().enumerate() {
+        let line = if idx == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
         let stripped = line.trim();
         if idx == 0 && stripped == "---" {
             in_frontmatter = true;
@@ -682,8 +687,13 @@ fn extract_mcp_config(cf: &ContextFile) -> Result<ParsedMcpConfig, String> {
         return Ok(ParsedMcpConfig::default());
     }
     if cf.path.ends_with(".toml") {
-        let val = toml::from_str::<toml::Value>(&cf.content)
-            .map_err(|e| format!("Invalid TOML in {}: {}", cf.file_name, e))?;
+        let val = toml::from_str::<toml::Value>(&cf.content).map_err(|e| {
+            format!(
+                "Invalid TOML in {}: {}",
+                cf.file_name,
+                redact_secrets(&e.to_string())
+            )
+        })?;
         let mut parsed = ParsedMcpConfig::default();
         if let Some(table) = val.get("mcp_servers").and_then(|v| v.as_table()) {
             for (name, srv_val) in table {
@@ -700,8 +710,13 @@ fn extract_mcp_config(cf: &ContextFile) -> Result<ParsedMcpConfig, String> {
     }
 
     let cleaned = strip_jsonc(&cf.content);
-    let val = serde_json::from_str::<serde_json::Value>(&cleaned)
-        .map_err(|e| format!("Invalid JSON/JSONC in {}: {}", cf.file_name, e))?;
+    let val = serde_json::from_str::<serde_json::Value>(&cleaned).map_err(|e| {
+        format!(
+            "Invalid JSON/JSONC in {}: {}",
+            cf.file_name,
+            redact_secrets(&e.to_string())
+        )
+    })?;
     let mut parsed = ParsedMcpConfig::default();
     collect_disabled_list(&val, &mut parsed.disabled_mcpjson_servers);
 
@@ -2189,5 +2204,14 @@ mod unit_tests {
             sarif_uri("/tmp/some-project/.contextlint.toml", None),
             ".contextlint.toml"
         );
+    }
+
+    #[test]
+    fn extract_directives_skips_yaml_frontmatter_with_leading_bom() {
+        let content = "\u{feff}---\ndescription: Always use yarn\n---\n- Always use npm\n";
+        let dirs = extract_directives(content, ".cursor/rules/test.mdc");
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].normalized.contains("npm"));
+        assert!(!dirs[0].normalized.contains("yarn"));
     }
 }

@@ -738,10 +738,16 @@ fn directive_scopes(group_name: &str, normalized: &str) -> HashSet<&'static str>
     if group_name == "response_language" {
         let artifact_res = ARTIFACT_SCOPE_RES.get_or_init(|| {
             [
-                ("comments", r"\b(comment|comments|comentario|comentarios|docstring|docstrings)\b"),
+                (
+                    "comments",
+                    r"\b(comment|comments|comentario|comentarios|docstring|docstrings)\b",
+                ),
                 ("commits", r"\b(commit|commits)\b"),
                 ("docs", r"\b(docs|documentation|documentación|readme)\b"),
-                ("identifiers", r"\b(identifier|identifiers|variable|variables|naming)\b"),
+                (
+                    "identifiers",
+                    r"\b(identifier|identifiers|variable|variables|naming)\b",
+                ),
                 ("logs", r"\b(log|logs|error message|error messages)\b"),
             ]
             .into_iter()
@@ -1158,9 +1164,8 @@ fn scan_exposed_secrets(files: &[&ContextFile], findings: &mut Vec<Finding>) {
 
 fn extract_disabled_rules(content: &str) -> HashSet<String> {
     static DISABLE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = DISABLE_RE.get_or_init(|| {
-        Regex::new(r"<!--\s*context-lint-disable\s+([^>]+?)\s*-->").unwrap()
-    });
+    let re = DISABLE_RE
+        .get_or_init(|| Regex::new(r"<!--\s*context-lint-disable\s+([^>]+?)\s*-->").unwrap());
     let mut disabled = HashSet::new();
     let mut fence: Option<char> = None;
 
@@ -1199,10 +1204,7 @@ fn extract_disabled_rules(content: &str) -> HashSet<String> {
     disabled
 }
 
-fn split_file_ref<'a>(
-    file_ref: &'a str,
-    known_paths: &HashSet<&str>,
-) -> (&'a str, Option<usize>) {
+fn split_file_ref<'a>(file_ref: &'a str, known_paths: &HashSet<&str>) -> (&'a str, Option<usize>) {
     if known_paths.contains(file_ref) {
         return (file_ref, None);
     }
@@ -1261,12 +1263,24 @@ fn atomic_symlink(target: &str, link_path: &Path) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixStatus {
     NoDualRoot,
-    Fixed { claude_path: PathBuf, agents_path: PathBuf },
-    DryRun { claude_path: PathBuf, agents_path: PathBuf },
-    ContentDiffers { claude_path: PathBuf, agents_path: PathBuf },
+    Fixed {
+        claude_path: PathBuf,
+        agents_path: PathBuf,
+    },
+    DryRun {
+        claude_path: PathBuf,
+        agents_path: PathBuf,
+    },
+    ContentDiffers {
+        claude_path: PathBuf,
+        agents_path: PathBuf,
+    },
 }
 
-pub fn fix_dual_root_instructions(files: &[ContextFile], dry_run: bool) -> Result<FixStatus, String> {
+pub fn fix_dual_root_instructions(
+    files: &[ContextFile],
+    dry_run: bool,
+) -> Result<FixStatus, String> {
     let proj_claude = files
         .iter()
         .find(|f| is_root_project_instruction(f, "CLAUDE.md"));
@@ -1355,10 +1369,7 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
         .iter()
         .filter(|f| f.kind == "skill")
         .collect();
-    let mcp_files: Vec<&ContextFile> = filtered_files
-        .iter()
-        .filter(|f| f.kind == "mcp")
-        .collect();
+    let mcp_files: Vec<&ContextFile> = filtered_files.iter().filter(|f| f.kind == "mcp").collect();
 
     for cf in filtered_files.iter().filter(|f| f.kind == "broken_symlink") {
         findings.push(Finding {
@@ -1794,9 +1805,7 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
             .collect();
         let a_mcps: Vec<&McpServerInfo> = mcp_summary
             .iter()
-            .filter(|m| {
-                (mcp_masks_by_file.get(m.file.as_str()).copied().unwrap_or(0) & bit) != 0
-            })
+            .filter(|m| (mcp_masks_by_file.get(m.file.as_str()).copied().unwrap_or(0) & bit) != 0)
             .collect();
 
         if a_instr.is_empty() && a_skills.is_empty() && a_mcps.is_empty() {
@@ -1806,7 +1815,11 @@ pub fn analyze_context_with_options(files: &[ContextFile], opts: &AnalyzeOptions
         let i_tok: usize = a_instr.iter().map(|f| f.est_tokens).sum();
         let s_tok: usize = a_skills
             .iter()
-            .map(|f| *skill_meta_tokens_by_path.get(f.path.as_str()).unwrap_or(&80))
+            .map(|f| {
+                *skill_meta_tokens_by_path
+                    .get(f.path.as_str())
+                    .unwrap_or(&80)
+            })
             .sum();
         let m_tok: usize = a_mcps.iter().map(|m| m.est_tokens).sum();
         per_agent.insert(

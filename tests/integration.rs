@@ -113,7 +113,11 @@ fn broken_symlink_emits_finding() {
     use std::os::unix::fs::symlink;
 
     let proj = TempDir::new().unwrap();
-    symlink(proj.path().join("missing.md"), proj.path().join("AGENTS.md")).unwrap();
+    symlink(
+        proj.path().join("missing.md"),
+        proj.path().join("AGENTS.md"),
+    )
+    .unwrap();
 
     let files = discover_context_files(proj.path(), false, None);
     let report = analyze_context(&files, 400, 1500);
@@ -140,7 +144,11 @@ fn parses_jsonc_and_warns_on_invalid_mcp_config() {
     )
     .unwrap();
     fs::create_dir_all(proj.path().join(".cursor")).unwrap();
-    fs::write(proj.path().join(".cursor").join("mcp.json"), "{ invalid json").unwrap();
+    fs::write(
+        proj.path().join(".cursor").join("mcp.json"),
+        "{ invalid json",
+    )
+    .unwrap();
 
     let files = discover_context_files(proj.path(), false, None);
     let report = analyze_context(&files, 400, 1500);
@@ -193,7 +201,11 @@ fn ignores_disabled_mcps_and_reads_claude_project_mcps() {
 
     let files = discover_context_files(proj.path(), true, Some(home.path()));
     let report = analyze_context(&files, 400, 1500);
-    let names: Vec<&str> = report.mcp_servers.iter().map(|m| m.server.as_str()).collect();
+    let names: Vec<&str> = report
+        .mcp_servers
+        .iter()
+        .map(|m| m.server.as_str())
+        .collect();
     assert!(names.contains(&"active-proj"));
     assert!(names.contains(&"codex_enabled"));
     assert!(names.contains(&"proj-from-claude"));
@@ -372,7 +384,11 @@ fn per_agent_budget_and_agent_filter_claude() {
             ignore_rules: Vec::new(),
         },
     );
-    let codes: Vec<&str> = claude_only.findings.iter().map(|f| f.code.as_str()).collect();
+    let codes: Vec<&str> = claude_only
+        .findings
+        .iter()
+        .map(|f| f.code.as_str())
+        .collect();
     assert!(!codes.contains(&"DUAL_ROOT_INSTRUCTIONS"));
     assert!(!codes.contains(&"CONFLICT_PACKAGE_MANAGER"));
     assert!(!codes.contains(&"HEAVY_GLOBAL_MCP"));
@@ -551,7 +567,9 @@ fn sarif_output_is_valid_and_fail_on_warning_exits_nonzero() {
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["version"], "2.1.0");
     let results = parsed["runs"][0]["results"].as_array().unwrap();
-    assert!(results.iter().any(|r| r["ruleId"] == "DUAL_ROOT_INSTRUCTIONS"));
+    assert!(results
+        .iter()
+        .any(|r| r["ruleId"] == "DUAL_ROOT_INSTRUCTIONS"));
 }
 
 #[cfg(unix)]
@@ -687,14 +705,20 @@ fn disabled_mcpjson_servers_does_not_affect_cursor_mcp() {
     let files = discover_context_files(proj.path(), true, Some(home.path()));
     let report = analyze_context(&files, 400, 1500);
     assert_eq!(report.mcp_servers.len(), 1);
-    assert!(report.mcp_servers[0].file.ends_with(".cursor/mcp.json")
-        || report.mcp_servers[0].file.ends_with(".cursor\\mcp.json"));
+    assert!(
+        report.mcp_servers[0].file.ends_with(".cursor/mcp.json")
+            || report.mcp_servers[0].file.ends_with(".cursor\\mcp.json")
+    );
 }
 
 #[test]
 fn invalid_contextlint_toml_emits_warning() {
     let proj = TempDir::new().unwrap();
-    fs::write(proj.path().join(".contextlint.toml"), "warn_tokens = [invalid\n").unwrap();
+    fs::write(
+        proj.path().join(".contextlint.toml"),
+        "warn_tokens = [invalid\n",
+    )
+    .unwrap();
     fs::write(proj.path().join("CLAUDE.md"), "- Always use cargo test.\n").unwrap();
 
     let files = discover_context_files(proj.path(), false, None);

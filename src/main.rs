@@ -189,11 +189,7 @@ fn main() -> ExitCode {
 
     if cli.fix || cli.dry_run {
         if cli.agent != AgentFilter::All {
-            let agent_name = cli
-                .agent
-                .into_agent()
-                .map(|a| a.as_str())
-                .unwrap_or("all");
+            let agent_name = cli.agent.into_agent().map(|a| a.as_str()).unwrap_or("all");
             eprintln!(
                 "Skipping --fix: DUAL_ROOT_INSTRUCTIONS requires --agent all (got --agent {}).",
                 agent_name
@@ -283,9 +279,11 @@ fn main() -> ExitCode {
         }
     }
 
-    let fail_on = cli
-        .fail_on
-        .or(if cli.strict { Some(FailOn::Error) } else { None });
+    let fail_on = cli.fail_on.or(if cli.strict {
+        Some(FailOn::Error)
+    } else {
+        None
+    });
     let should_fail = match fail_on {
         Some(FailOn::Error) => report.findings.iter().any(|f| f.severity == "error"),
         Some(FailOn::Warning) => report

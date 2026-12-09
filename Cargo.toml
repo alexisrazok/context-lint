@@ -2,8 +2,10 @@
 name = "context-lint"
 version = "0.2.0"
 edition = "2021"
+authors = ["alexisrazok"]
 description = "Fast cross-platform linter for AI coding agent context files (CLAUDE.md, AGENTS.md, GEMINI.md, Cursor rules, skills, and MCP bloat)."
 license = "Apache-2.0"
+homepage = "https://github.com/alexisrazok/context-lint"
 repository = "https://github.com/alexisrazok/context-lint"
 readme = "README.md"
 keywords = ["ai", "agents", "linter", "mcp", "claude"]

@@ -1,6 +1,10 @@
 ---
 name: context-lint
 description: Automatically audit AI agent context files (CLAUDE.md, AGENTS.md, GEMINI.md, Cursor rules, skills, and MCP configs) for token bloat, duplicate rules, and conflicting instructions. Trigger whenever editing agent instruction files, adding MCP servers, or debugging why an agent ignores rules.
+author: alexisrazok
+publisher: alexisrazok
+repository: https://github.com/alexisrazok/context-lint
+license: Apache-2.0
 ---
 
 # context-lint
